@@ -21,5 +21,5 @@ app.use(errorHandler);
 
 app.listen(PORT, async () => {
     await MongoDB_Connection();
-    console.log(`Serveur demarrer sur http://127.0.0.0.1:${PORT}`);
+    console.log(`Serveur demarrer sur http://127.0.0.1:${PORT}`);
 });

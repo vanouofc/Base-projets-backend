@@ -8,10 +8,13 @@ if (!Resend_API_KEY) {
   throw new Error("RESEND_API_KEY n'est pas défini.");
 };
 
-const FROM = process.env.FROM;
-if (!FROM) {
-  throw new Error("FROM n'est pas défini.");
+const APP_NAME = process.env.APP_NAME;
+const DOMAIN = process.env.DOMAIN;
+if (!DOMAIN || !APP_NAME) {
+  throw new Error("Le domaine et/ou le nom de l'application ne sont pas définis.");
 };
+
+const FROM = `${APP_NAME} <${DOMAIN}>`;
 
 const resend = new Resend(Resend_API_KEY);
 

@@ -26,6 +26,10 @@ const userSchema = new mongoose.Schema({
         type: Date,
         default: null,
     },
+    emailOtpAttempts: {
+        type: Number,
+        default: 0,
+    },
     emailVerified: {
         type: Boolean,
         default: false,
@@ -56,6 +60,10 @@ const userSchema = new mongoose.Schema({
         type: Date,
         default: null,
     },
+    a2fOtpAttempts: {
+        type: Number,
+        default: 0,
+    },
     isActive: {
         type: Boolean,
         default: true,
@@ -71,6 +79,10 @@ const userSchema = new mongoose.Schema({
     resetPasswordOtpExpires: {
         type: Date,
         default: null,
+    },
+    resetPasswordOtpAttempts: {
+        type: Number,
+        default: 0,
     },
     tokenVersion: {
         type: Number,
