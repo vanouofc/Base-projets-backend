@@ -26,6 +26,6 @@ export const otpLimiter = createLimiter(
 
 // Routes qui envoient un email : limite le spam.
 export const emailLimiter = createLimiter(
-    5,
+    10,
     "Trop de demandes d'envoi d'email. Réessayez dans 15 minutes."
 );

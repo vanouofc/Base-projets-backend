@@ -5,14 +5,12 @@ import {
     verifyEmailService,
     resendEmailOtpService,
     verify2faService,
-    requestEnable2faService,
-    confirmEnable2faService,
-    disable2faService,
     forgotPasswordService,
     resetPasswordService,
     logoutService,
 } from "../service/auth.service.js";
 import normalizeEmail from "../utils/normalizeemail.js";
+import { MFA_COOKIE, DEVICE_COOKIE, setAccessCookie, clearAccessCookie, setMfaCookie, clearMfaCookie, setDeviceCookie } from "../utils/cookies.js";
 import {
     isNonEmptyString,
     isValidName,
@@ -21,6 +19,11 @@ import {
     isValidOtp,
     isStrongPassword,
 } from "../utils/validators.js";
+
+// Contexte de connexion transmis aux services (alerte nouvel appareil, logs).
+function loginContext(req) {
+    return { ip: req.ip, userAgent: req.get("user-agent"), deviceId: req.cookies?.[DEVICE_COOKIE] };
+};
 
 const INVALID_EMAIL = "Email invalide.";
 const INVALID_OTP = "Le code doit être composé de 6 chiffres.";
@@ -76,11 +79,12 @@ export const verifyEmailController = async (req, res, next) => {
         };
 
         const normalizedEmail = normalizeEmail(email);
-        const { user, token } = await verifyEmailService(normalizedEmail, otp);
+        const { user, token, deviceId } = await verifyEmailService(normalizedEmail, otp, loginContext(req));
+        setAccessCookie(res, token);
+        setDeviceCookie(res, deviceId);
 
         res.status(200).json({
             message: "Email vérifié avec succès.",
-            token,
             user
         });
     } catch (error) {
@@ -101,7 +105,7 @@ export const resendEmailOtpController = async (req, res, next) => {
         const normalizedEmail = normalizeEmail(email);
         await resendEmailOtpService(normalizedEmail);
 
-        res.status(200).json({ message: "Un nouveau code de vérification a été envoyé." });
+        res.status(200).json({ message: "Si un compte non vérifié existe avec cet email, un nouveau code a été envoyé." });
     } catch (error) {
         next(error);
     }
@@ -118,19 +122,20 @@ export const signInController = async (req, res, next) => {
         };
 
         const normalizedEmail = normalizeEmail(email);
-        const result = await signInService(normalizedEmail, password);
+        const result = await signInService(normalizedEmail, password, loginContext(req));
 
         if (result.twoFactorRequired) {
+            setMfaCookie(res, result.mfaToken);
             return res.status(200).json({
                 message: "Un code de vérification a été envoyé par email.",
-                twoFactorRequired: true,
-                email: result.email
+                twoFactorRequired: true
             });
         };
 
+        setAccessCookie(res, result.token);
+        setDeviceCookie(res, result.deviceId);
         res.status(200).json({
             message: "Connexion réussie.",
-            token: result.token,
             user: result.user
         });
     } catch (error) {
@@ -140,41 +145,11 @@ export const signInController = async (req, res, next) => {
 
 export const verify2faController = async (req, res, next) => {
     try {
-        const { email, otp } = req.body;
-        if(!email || !otp) {
-            return res.status(400).json({ message: "Email et code sont requis." });
-        };
-        if(!isValidEmail(email)) {
-            return res.status(400).json({ message: INVALID_EMAIL });
-        };
-        if(!isValidOtp(otp)) {
-            return res.status(400).json({ message: INVALID_OTP });
+        const mfaToken = req.cookies?.[MFA_COOKIE];
+        if(!mfaToken) {
+            return res.status(401).json({ message: "Vérification expirée ou invalide. Veuillez vous reconnecter." });
         };
 
-        const normalizedEmail = normalizeEmail(email);
-        const { user, token } = await verify2faService(normalizedEmail, otp);
-
-        res.status(200).json({
-            message: "Connexion réussie.",
-            token,
-            user
-        });
-    } catch (error) {
-        next(error);
-    }
-};
-
-export const requestEnable2faController = async (req, res, next) => {
-    try {
-        await requestEnable2faService(req.userId);
-        res.status(200).json({ message: "Un code d'activation a été envoyé par email." });
-    } catch (error) {
-        next(error);
-    }
-};
-
-export const confirmEnable2faController = async (req, res, next) => {
-    try {
         const { otp } = req.body;
         if(!otp) {
             return res.status(400).json({ message: "Code requis." });
@@ -183,25 +158,15 @@ export const confirmEnable2faController = async (req, res, next) => {
             return res.status(400).json({ message: INVALID_OTP });
         };
 
-        const user = await confirmEnable2faService(req.userId, otp);
-        res.status(200).json({ message: "2FA activé avec succès.", user });
-    } catch (error) {
-        next(error);
-    }
-};
+        const { user, token, deviceId } = await verify2faService(mfaToken, otp, loginContext(req));
+        clearMfaCookie(res);
+        setAccessCookie(res, token);
+        setDeviceCookie(res, deviceId);
 
-export const disable2faController = async (req, res, next) => {
-    try {
-        const { password } = req.body;
-        if(!password) {
-            return res.status(400).json({ message: "Mot de passe requis." });
-        };
-        if(!isNonEmptyString(password)) {
-            return res.status(400).json({ message: "Mot de passe invalide." });
-        };
-
-        const user = await disable2faService(req.userId, password);
-        res.status(200).json({ message: "2FA désactivé avec succès.", user });
+        res.status(200).json({
+            message: "Connexion réussie.",
+            user
+        });
     } catch (error) {
         next(error);
     }
@@ -251,7 +216,7 @@ export const resetPasswordController = async (req, res, next) => {
     }
 };
 
-export async function getSessionController(req, res, next) {
+export const getSessionController = async (req, res, next) => {
   try {
     const user = await getSessionService(req.userId); // rempli par requireAuth
     res.set("Cache-Control", "no-store");
@@ -261,9 +226,10 @@ export async function getSessionController(req, res, next) {
   }
 };
 
-export async function logoutController(req, res, next) {
+export const logoutController = async (req, res, next) => {
   try {
     await logoutService(req.userId); // rempli par requireAuth
+    clearAccessCookie(res);
     res.status(200).json({ message: "Déconnexion réussie." });
   } catch (err) {
     next(err);

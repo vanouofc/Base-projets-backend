@@ -1,26 +1,82 @@
 import User from '../model/user.model.js';
-import dotenv from 'dotenv';
-import { hashPassword, comparePassword, generateToken } from "../utils/TokenPassword.js";
+import { hashPassword, comparePassword, generateAccessToken, generateMfaToken, verifyMfaToken } from "../utils/TokenPassword.js";
 import { generateOtp, hashOtp, compareOtp, getOtpExpiry, isOtpExpired } from "../utils/otp.js";
 import { renderUser } from "../utils/renderuser.js";
 import escapeHtml from "../utils/escapehtml.js";
-import { sendEmail } from "../config/email.js";
-
-dotenv.config();
+import { sendEmail, sendNotification } from "../config/email.js";
+import httpError from "../utils/httpError.js";
+import securityLog from "../utils/securityLog.js";
+import { registerLoginDevice } from "./device.service.js";
 
 const MAX_OTP_ATTEMPTS = 3;
+
+// Hash factice comparé quand l'email est inconnu, pour que la réponse prenne
+// le même temps que l'email existe ou non (sinon le délai révèle les comptes).
+const DUMMY_PASSWORD_HASH = await hashPassword("dummy-password-for-timing");
+
+const INVALID_CODE = "Code invalide ou expiré.";
+const INVALID_CREDENTIALS = "Email ou mot de passe incorrect.";
+
+// Verrouillage temporaire d'un compte après trop d'échecs de mot de passe.
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOCK_DURATION_MS = 15 * 60 * 1000;
+
+function isLocked(user) {
+    return Boolean(user.lockUntil) && user.lockUntil.getTime() > Date.now();
+};
+
+// Compte un échec de façon atomique (pipeline MongoDB) pour que des requêtes
+// parallèles ne puissent pas dépasser la limite. Si un ancien verrou a expiré,
+// le compteur repart de 1. Renvoie le document mis à jour.
+async function registerFailedLogin(userId) {
+    const now = new Date();
+    const lockExpired = { $and: [{ $ne: [{ $ifNull: ["$lockUntil", null] }, null] }, { $lte: ["$lockUntil", now] }] };
+
+    return User.findOneAndUpdate(
+        { _id: userId },
+        [
+            { $set: {
+                failedLoginAttempts: { $cond: [lockExpired, 1, { $add: [{ $ifNull: ["$failedLoginAttempts", 0] }, 1] }] },
+                lockUntil: { $cond: [lockExpired, null, { $ifNull: ["$lockUntil", null] }] },
+            } },
+            { $set: {
+                lockUntil: { $cond: [
+                    { $gte: ["$failedLoginAttempts", MAX_LOGIN_ATTEMPTS] },
+                    new Date(now.getTime() + LOCK_DURATION_MS),
+                    "$lockUntil",
+                ] },
+            } },
+        ],
+        { returnDocument: "after", updatePipeline: true }
+    );
+};
+
+// Le bon mot de passe a été saisi sur un compte verrouillé : soit l'utilisateur
+// lui-même (après plusieurs fautes de frappe), soit un attaquant qui l'a trouvé.
+// On prévient le titulaire, une seule fois par verrouillage (mise à jour atomique).
+async function alertPossibleCompromise(user, ip) {
+    const claimed = await User.updateOne(
+        { _id: user._id, compromiseAlertLockUntil: { $ne: user.lockUntil } },
+        { $set: { compromiseAlertLockUntil: user.lockUntil } }
+    );
+    if (claimed.modifiedCount === 0) return; // alerte déjà envoyée pour ce verrou
+
+    securityLog("PASSWORD_POSSIBLY_COMPROMISED", { userId: String(user._id), ip });
+    await sendNotification(user.email, "Alerte de sécurité sur votre compte", `<p>Bonjour ${escapeHtml(user.prenom)},</p><p>Votre mot de passe correct vient d'être saisi alors que votre compte était verrouillé suite à plusieurs tentatives échouées.</p><p><strong>Si c'était vous</strong>, vous pourrez vous connecter normalement à la fin du verrouillage.</p><p><strong>Si ce n'était pas vous</strong>, votre mot de passe est probablement connu d'une autre personne : changez-le dès maintenant via « Mot de passe oublié » et activez la double authentification.</p>`);
+};
 
 const OTP_FIELDS = {
     email: { code: "emailotp", expires: "emailOtpExpires", attempts: "emailOtpAttempts" },
     a2f: { code: "a2fotp", expires: "a2fOtpExpires", attempts: "a2fOtpAttempts" },
     resetPassword: { code: "resetPasswordOtp", expires: "resetPasswordOtpExpires", attempts: "resetPasswordOtpAttempts" },
+    emailChange: { code: "emailChangeOtp", expires: "emailChangeOtpExpires", attempts: "emailChangeOtpAttempts" },
 };
 
 // Vérifie un code OTP en comptant les essais. L'essai est compté en base de façon
 // atomique AVANT la comparaison, pour que des requêtes parallèles ne puissent pas
 // dépasser la limite. En cas de succès, le code est effacé sur `user` (à sauvegarder
 // par l'appelant).
-async function verifyOtpOrThrow(user, type, otp) {
+export async function verifyOtpOrThrow(user, type, otp) {
     const { code, expires, attempts } = OTP_FIELDS[type];
 
     if (!user[code] || isOtpExpired(user[expires])) {
@@ -79,24 +135,25 @@ export async function signUpService (userData) {
     });
     await newUser.save();
 
-    await sendEmail(newUser.email, "Vérifiez votre adresse email", `<p>Bonjour ${escapeHtml(newUser.prenom)},</p><p>Votre code de vérification est : <strong>${otp}</strong></p><p>Ce code expire dans 10 minutes.</p>`);
+    try {
+        await sendEmail(newUser.email, "Vérifiez votre adresse email", `<p>Bonjour ${escapeHtml(newUser.prenom)},</p><p>Votre code de vérification est : <strong>${otp}</strong></p><p>Ce code expire dans 10 minutes.</p>`);
+    } catch (error) {
+        // Sans le code, le compte serait bloqué et l'email/téléphone réservés :
+        // on annule l'inscription pour que l'utilisateur puisse réessayer.
+        await User.deleteOne({ _id: newUser._id });
+        throw error;
+    };
 
     const publicUser = await renderUser(newUser);
     return { user: publicUser };
 };
 
-export async function verifyEmailService (email, otp) {
+// `ctx` = { ip, userAgent, deviceId } : contexte de connexion fourni par le contrôleur.
+export async function verifyEmailService (email, otp, ctx = {}) {
     const user = await User.findOne({ email });
-    if (!user) {
-        const error = new Error("Utilisateur introuvable.");
-        error.statusCode = 404;
-        throw error;
-    };
-
-    if (user.emailVerified) {
-        const error = new Error("Cet email est déjà vérifié.");
-        error.statusCode = 400;
-        throw error;
+    // Même réponse qu'un mauvais code : ne révèle ni l'existence du compte ni son état.
+    if (!user || user.emailVerified) {
+        throw httpError(400, INVALID_CODE);
     };
 
     await verifyOtpOrThrow(user, "email", otp);
@@ -104,26 +161,17 @@ export async function verifyEmailService (email, otp) {
     user.emailVerified = true;
     await user.save();
 
-    await sendEmail(user.email, "Bienvenue sur notre application", `<p>Bonjour ${escapeHtml(user.prenom)},</p><p>Votre email a été vérifié avec succès. Nous sommes ravis de vous compter dans notre communauté.</p>`);
+    await sendNotification(user.email, "Bienvenue sur notre application", `<p>Bonjour ${escapeHtml(user.prenom)},</p><p>Votre email a été vérifié avec succès. Nous sommes ravis de vous compter dans notre communauté.</p>`);
 
-    const publicUser = await renderUser(user);
-    const token = await generateToken({ publicUser, tokenVersion: user.tokenVersion });
-
-    return { user: publicUser, token };
+    const deviceId = await registerLoginDevice(user, ctx, { alertOnNewDevice: false });
+    return { user: renderUser(user), token: generateAccessToken(user), deviceId };
 };
 
 export async function resendEmailOtpService (email) {
     const user = await User.findOne({ email });
-    if (!user) {
-        const error = new Error("Utilisateur introuvable.");
-        error.statusCode = 404;
-        throw error;
-    };
-
-    if (user.emailVerified) {
-        const error = new Error("Cet email est déjà vérifié.");
-        error.statusCode = 400;
-        throw error;
+    // Compte inconnu ou déjà vérifié : on sort silencieusement (réponse identique).
+    if (!user || user.emailVerified) {
+        return;
     };
 
     const otp = generateOtp();
@@ -132,16 +180,46 @@ export async function resendEmailOtpService (email) {
     user.emailOtpAttempts = 0;
     await user.save();
 
-    await sendEmail(user.email, "Vérifiez votre adresse email", `<p>Votre nouveau code de vérification est : <strong>${otp}</strong></p><p>Ce code expire dans 10 minutes.</p>`);
+    // Un échec d'envoi n'est que journalisé : renvoyer une erreur ici
+    // révélerait que le compte existe.
+    await sendNotification(user.email, "Vérifiez votre adresse email", `<p>Votre nouveau code de vérification est : <strong>${otp}</strong></p><p>Ce code expire dans 10 minutes.</p>`);
 };
 
-export async function signInService (email, password) {
+export async function signInService (email, password, ctx = {}) {
+    const { ip } = ctx;
     const user = await User.findOne({ email });
-    // Même message que l'email existe ou non, pour éviter l'énumération de comptes.
-    if (!user || !(await comparePassword(password, user.password))) {
-        const error = new Error("Email ou mot de passe incorrect.");
-        error.statusCode = 401;
-        throw error;
+    // Même message et même durée (bcrypt toujours exécuté) que l'email existe ou non.
+    const passwordOk = await comparePassword(password, user ? user.password : DUMMY_PASSWORD_HASH);
+    if (!user) {
+        throw httpError(401, INVALID_CREDENTIALS);
+    };
+
+    // Compte verrouillé : refusé même avec le bon mot de passe. Même réponse qu'un
+    // mauvais mot de passe pour ne pas révéler que le compte existe ; l'utilisateur
+    // a été prévenu par email au moment du verrouillage.
+    if (isLocked(user)) {
+        securityLog("LOGIN_ATTEMPT_ON_LOCKED_ACCOUNT", { userId: String(user._id), ip, passwordCorrect: passwordOk, lockUntil: user.lockUntil });
+        if (passwordOk) {
+            await alertPossibleCompromise(user, ip);
+        };
+        throw httpError(401, INVALID_CREDENTIALS);
+    };
+
+    if (!passwordOk) {
+        const updated = await registerFailedLogin(user._id);
+        // Égalité stricte : un seul des appels parallèles déclenche l'alerte.
+        if (updated?.failedLoginAttempts === MAX_LOGIN_ATTEMPTS) {
+            securityLog("ACCOUNT_LOCKED", { userId: String(user._id), ip, lockUntil: updated.lockUntil });
+            await sendNotification(user.email, "Compte temporairement verrouillé", `<p>Bonjour ${escapeHtml(user.prenom)},</p><p>Suite à ${MAX_LOGIN_ATTEMPTS} tentatives de connexion échouées, votre compte est verrouillé pendant ${LOCK_DURATION_MS / 60000} minutes.</p><p>Si vous n'êtes pas à l'origine de ces tentatives, réinitialisez votre mot de passe via « Mot de passe oublié » : cela débloquera aussi votre compte.</p>`);
+        };
+        throw httpError(401, INVALID_CREDENTIALS);
+    };
+
+    // Mot de passe correct : on efface l'historique d'échecs.
+    if (user.failedLoginAttempts || user.lockUntil) {
+        user.failedLoginAttempts = 0;
+        user.lockUntil = null;
+        await user.save();
     };
 
     if (!user.emailVerified) {
@@ -159,103 +237,34 @@ export async function signInService (email, password) {
 
         await sendEmail(user.email, "Votre code de connexion", `<p>Votre code de vérification est : <strong>${otp}</strong></p><p>Ce code expire dans 10 minutes.</p>`);
 
-        return { twoFactorRequired: true, email: user.email };
+        return { twoFactorRequired: true, mfaToken: generateMfaToken(user) };
     };
 
-    const publicUser = await renderUser(user);
-    const token = await generateToken({ publicUser, tokenVersion: user.tokenVersion });
-
-    return { user: publicUser, token };
+    const deviceId = await registerLoginDevice(user, ctx);
+    return { user: renderUser(user), token: generateAccessToken(user), deviceId };
 };
 
-export async function verify2faService (email, otp) {
-    const user = await User.findOne({ email });
-    if (!user) {
-        const error = new Error("Utilisateur introuvable.");
-        error.statusCode = 404;
-        throw error;
+// Deuxième étape de la connexion : exige le jeton délivré par signInService
+// (preuve que le mot de passe a été validé) en plus du code reçu par email.
+export async function verify2faService (mfaToken, otp, ctx = {}) {
+    let payload;
+    try {
+        payload = verifyMfaToken(mfaToken);
+    } catch {
+        throw httpError(401, "Vérification expirée ou invalide. Veuillez vous reconnecter.");
     };
 
-    if (!user.a2fEnabled) {
-        const error = new Error("Le 2FA n'est pas activé pour ce compte.");
-        error.statusCode = 400;
-        throw error;
+    const user = await User.findById(payload.sub);
+    // tokenVersion change à la déconnexion et au changement de mot de passe.
+    if (!user || user.tokenVersion !== payload.tv || !user.a2fEnabled) {
+        throw httpError(401, "Vérification expirée ou invalide. Veuillez vous reconnecter.");
     };
 
     await verifyOtpOrThrow(user, "a2f", otp);
     await user.save();
 
-    const publicUser = await renderUser(user);
-    const token = await generateToken({ publicUser, tokenVersion: user.tokenVersion });
-
-    return { user: publicUser, token };
-};
-
-export async function requestEnable2faService (userId) {
-    const user = await User.findById(userId);
-    if (!user) {
-        const error = new Error("Utilisateur introuvable.");
-        error.statusCode = 404;
-        throw error;
-    };
-
-    if (user.a2fEnabled) {
-        const error = new Error("Le 2FA est déjà activé.");
-        error.statusCode = 400;
-        throw error;
-    };
-
-    const otp = generateOtp();
-    user.a2fotp = await hashOtp(otp);
-    user.a2fOtpExpires = getOtpExpiry();
-    user.a2fOtpAttempts = 0;
-    await user.save();
-
-    await sendEmail(user.email, "Activation du 2FA", `<p>Votre code d'activation du 2FA est : <strong>${otp}</strong></p><p>Ce code expire dans 10 minutes.</p>`);
-};
-
-export async function confirmEnable2faService (userId, otp) {
-    const user = await User.findById(userId);
-    if (!user) {
-        const error = new Error("Utilisateur introuvable.");
-        error.statusCode = 404;
-        throw error;
-    };
-
-    await verifyOtpOrThrow(user, "a2f", otp);
-
-    user.a2fEnabled = true;
-    await user.save();
-
-    await sendEmail(user.email, "2FA activé", `<p>Bonjour ${escapeHtml(user.prenom)},</p><p>Le 2FA a été activé avec succès sur votre compte. Si vous n'êtes pas à l'origine de cette action, contactez le support immédiatement.</p>`);
-
-    return renderUser(user);
-};
-
-export async function disable2faService (userId, password) {
-    const user = await User.findById(userId);
-    if (!user) {
-        const error = new Error("Utilisateur introuvable.");
-        error.statusCode = 404;
-        throw error;
-    };
-
-    const isMatch = await comparePassword(password, user.password);
-    if (!isMatch) {
-        const error = new Error("Mot de passe incorrect.");
-        error.statusCode = 401;
-        throw error;
-    };
-
-    user.a2fEnabled = false;
-    user.a2fotp = null;
-    user.a2fOtpExpires = null;
-    user.a2fOtpAttempts = 0;
-    await user.save();
-
-    await sendEmail(user.email, "2FA désactivé", `<p>Bonjour ${escapeHtml(user.prenom)},</p><p>Le 2FA a été désactivé sur votre compte. Si vous n'êtes pas à l'origine de cette action, contactez le support immédiatement.</p>`);
-
-    return renderUser(user);
+    const deviceId = await registerLoginDevice(user, ctx);
+    return { user: renderUser(user), token: generateAccessToken(user), deviceId };
 };
 
 export async function forgotPasswordService (email) {
@@ -271,25 +280,35 @@ export async function forgotPasswordService (email) {
     user.resetPasswordOtpAttempts = 0;
     await user.save();
 
-    await sendEmail(user.email, "Réinitialisation de mot de passe", `<p>Votre code de réinitialisation est : <strong>${otp}</strong></p><p>Ce code expire dans 10 minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.</p>`);
+    // Un échec d'envoi n'est que journalisé : renvoyer une erreur ici
+    // révélerait que le compte existe.
+    await sendNotification(user.email, "Réinitialisation de mot de passe", `<p>Votre code de réinitialisation est : <strong>${otp}</strong></p><p>Ce code expire dans 10 minutes. Si vous n'êtes pas à l'origine de cette demande, ignorez cet email.</p>`);
 };
 
 export async function resetPasswordService (email, otp, newPassword) {
     const user = await User.findOne({ email });
     if (!user) {
         // Même message que pour un code invalide, pour éviter l'énumération de comptes.
-        const error = new Error("Code invalide ou expiré.");
-        error.statusCode = 400;
-        throw error;
+        throw httpError(400, INVALID_CODE);
     };
 
     await verifyOtpOrThrow(user, "resetPassword", otp);
 
     user.password = await hashPassword(newPassword);
     user.tokenVersion += 1; // invalide toutes les sessions ouvertes avec l'ancien mot de passe
+    // Le code reçu par email prouve la possession du compte et de l'adresse :
+    // on le débloque et on considère l'email comme vérifié.
+    user.failedLoginAttempts = 0;
+    user.lockUntil = null;
+    if (!user.emailVerified) {
+        user.emailVerified = true;
+        user.emailotp = null;
+        user.emailOtpExpires = null;
+        user.emailOtpAttempts = 0;
+    };
     await user.save();
 
-    await sendEmail(user.email, "Mot de passe modifié", `<p>Bonjour ${escapeHtml(user.prenom)},</p><p>Votre mot de passe vient d'être modifié. Si vous n'êtes pas à l'origine de cette action, contactez le support immédiatement.</p>`);
+    await sendNotification(user.email, "Mot de passe modifié", `<p>Bonjour ${escapeHtml(user.prenom)},</p><p>Votre mot de passe vient d'être modifié. Si vous n'êtes pas à l'origine de cette action, contactez le support immédiatement.</p>`);
 };
 
 export async function logoutService (userId) {

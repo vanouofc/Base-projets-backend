@@ -88,6 +88,51 @@ const userSchema = new mongoose.Schema({
         type: Number,
         default: 0,
     },
+    failedLoginAttempts: {
+        type: Number,
+        default: 0,
+    },
+    lockUntil: {
+        type: Date,
+        default: null,
+    },
+    // Date de fin du verrou pour lequel l'alerte « mot de passe compromis » a été
+    // envoyée : garantit un seul email par verrouillage.
+    compromiseAlertLockUntil: {
+        type: Date,
+        default: null,
+    },
+    // Changement d'email en attente : la nouvelle adresse n'est appliquée
+    // qu'après saisie du code envoyé à cette adresse.
+    pendingEmail: {
+        type: String,
+        default: null,
+        trim: true,
+    },
+    emailChangeOtp: {
+        type: String,
+        default: null,
+    },
+    emailChangeOtpExpires: {
+        type: Date,
+        default: null,
+    },
+    emailChangeOtpAttempts: {
+        type: Number,
+        default: 0,
+    },
+    // Appareils déjà utilisés pour se connecter (identifiant haché du cookie
+    // device_id) : une connexion depuis un appareil inconnu déclenche une alerte.
+    knownDevices: {
+        type: [{
+            _id: false,
+            idHash: { type: String, required: true },
+            lastSeenAt: { type: Date, required: true },
+            lastIp: { type: String, default: null },
+            userAgent: { type: String, default: null },
+        }],
+        default: [],
+    },
 }, {timestamps: true});
 
 userSchema.pre('find', function() {
@@ -104,6 +149,15 @@ userSchema.pre('findOne', function() {
 
 userSchema.index({ phone: 1 }, { unique: true });
 userSchema.index({ nom: 1});
+
+// Suppression automatique des comptes jamais vérifiés 24 h après leur création :
+// sans ça, n'importe qui pourrait réserver définitivement l'email ou le numéro
+// de téléphone d'une autre personne. Les comptes vérifiés ne sont jamais concernés.
+const UNVERIFIED_ACCOUNT_TTL_SECONDS = 24 * 60 * 60;
+userSchema.index(
+    { createdAt: 1 },
+    { expireAfterSeconds: UNVERIFIED_ACCOUNT_TTL_SECONDS, partialFilterExpression: { emailVerified: false } }
+);
 
 
 

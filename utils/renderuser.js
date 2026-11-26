@@ -7,6 +7,7 @@ export function renderUser(user) {
         emailVerified: user.emailVerified,
         phone: user.phone,
         a2fEnabled: user.a2fEnabled,
+        role: user.role,
         createdAt: user.createdAt
     };
 }

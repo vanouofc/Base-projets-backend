@@ -6,9 +6,6 @@ import {
     verifyEmailController,
     resendEmailOtpController,
     verify2faController,
-    requestEnable2faController,
-    confirmEnable2faController,
-    disable2faController,
     forgotPasswordController,
     resetPasswordController,
     logoutController,
@@ -25,9 +22,6 @@ authRouter.post('/resend-email-otp', emailLimiter, resendEmailOtpController);
 authRouter.post('/signin', signInLimiter, signInController);
 authRouter.post('/2fa/verify', otpLimiter, verify2faController);
 
-authRouter.post('/2fa/enable', emailLimiter, requireAuth, requestEnable2faController);
-authRouter.post('/2fa/enable/confirm', otpLimiter, requireAuth, confirmEnable2faController);
-authRouter.post('/2fa/disable', signInLimiter, requireAuth, disable2faController);
 
 authRouter.post('/forgot-password', emailLimiter, forgotPasswordController);
 authRouter.post('/reset-password', otpLimiter, resetPasswordController);
